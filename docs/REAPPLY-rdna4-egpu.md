@@ -1,4 +1,5 @@
 # Reapply Plan: amd-rdna4-egpu fork changes
+Optimisation and eGPU compatibilty
 
 This document records every change in this fork relative to upstream `ggml-org/llama.cpp`,
 so they can be re-applied to a fresh upstream checkout by hand. "Reapplying" means
