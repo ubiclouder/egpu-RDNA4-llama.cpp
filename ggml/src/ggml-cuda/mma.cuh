@@ -1336,6 +1336,43 @@ namespace ggml_cuda_mma {
 #endif // AMD_MFMA_AVAILABLE
     }
 
+    template <data_layout dl_d, data_layout dl_ab>
+    static __device__ __forceinline__ void mma(
+            tile<16, 16, float, dl_d> & D, const tile<16, 8, int, dl_ab> & A, const tile<16, 8, int, dl_ab> & B) {
+#if defined(RDNA4) && defined(AMD_WMMA_AVAILABLE)
+        // A and B hold packed fp8 (e4m3) values, 4 per int32. The fp8 WMMA fragment layout
+        // matches the iu8 layout (1 byte per element), so the operand packing is identical.
+        using float32x8_t = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+        float32x8_t * acc = (float32x8_t *) D.x;
+        using int32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+        int32x2_t * a_vec = (int32x2_t *) A.x;
+        int32x2_t * b_vec = (int32x2_t *) B.x;
+        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a_vec[0], b_vec[0], acc[0]);
+        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a_vec[1], b_vec[1], acc[0]);
+#else
+        GGML_UNUSED_VARS(D, A, B);
+        NO_DEVICE_CODE;
+#endif // defined(RDNA4) && defined(AMD_WMMA_AVAILABLE)
+    }
+
+    // Native 4-bit integer MMA (iu4) for RDNA4. A and B hold packed i4 values, 8 per int32.
+    // Each builtin call takes a single int32 (8 i4, K=8), two calls cover K=16. The fragment
+    // layout mirrors the iu8 overloads but with scalar (not v2i) operands, hence a dedicated
+    // name instead of an mma() overload to avoid ambiguity.
+    template <data_layout dl_d, data_layout dl_ab>
+    static __device__ __forceinline__ void mma_i4(
+            tile<16, 16, int, dl_d> & D, const tile<16, 4, int, dl_ab> & A, const tile<16, 4, int, dl_ab> & B) {
+#if defined(RDNA4) && defined(AMD_WMMA_AVAILABLE)
+        using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+        int32x8_t * acc = (int32x8_t *) D.x;
+        acc[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32_gfx12(true, A.x[0], true, B.x[0], acc[0], true);
+        acc[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32_gfx12(true, A.x[1], true, B.x[1], acc[0], true);
+#else
+        GGML_UNUSED_VARS(D, A, B);
+        NO_DEVICE_CODE;
+#endif // defined(RDNA4) && defined(AMD_WMMA_AVAILABLE)
+    }
+
     static __device__ __forceinline__ void mma(
             tile<32, 32, int> & D, const tile<32, 4, int> & A, const tile<32, 4, int> & B) {
 #if defined(AMD_MFMA_AVAILABLE)

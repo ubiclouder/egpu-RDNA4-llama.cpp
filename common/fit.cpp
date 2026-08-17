@@ -287,6 +287,41 @@ static void common_params_fit_impl(
         }
     }
 
+    // step 1b: if the KV cache type was not set by the user, try quantized KV cache types to free device memory
+    //   - preferred over reducing the context size in step 2
+    if (nd > 0 && cparams->type_k == GGML_TYPE_F16 && cparams->type_v == GGML_TYPE_F16) {
+        static const ggml_type kv_types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 };
+        for (const ggml_type kv_type : kv_types) {
+            cparams->type_k = kv_type;
+            cparams->type_v = kv_type;
+
+            dmds_t dmds_kv;
+            try {
+                dmds_kv = common_get_device_memory_data_impl(path_model, mparams, cparams, devs, hp_ngl, hp_nct, hp_nex, log_level);
+            } catch (const std::runtime_error & e) {
+                LOG_TRC("%s: failed to measure device memory with KV cache type %s: %s\n", __func__, ggml_type_name(kv_type), e.what());
+                break;
+            }
+
+            bool fits = true;
+            for (size_t id = 0; id < nd; id++) {
+                const int64_t used  = dmds_kv[id].mb.total();
+                const int64_t free_ = dmds_kv[id].free - used;
+                LOG_TRC("%s: KV cache type %s: id=%zu, %6" PRId64 " total, %6" PRId64 " used, %6" PRId64 " free vs. target of %6" PRId64 "\n",
+                    __func__, ggml_type_name(kv_type), id, dmds_kv[id].total/MiB, used/MiB, free_/MiB, margins[id]/MiB);
+                if (free_ < margins[id]) {
+                    fits = false;
+                    break;
+                }
+            }
+
+            if (fits) {
+                LOG_WRN("%s: KV cache type changed from f16 to %s to fit device memory\n", __func__, ggml_type_name(kv_type));
+                return;
+            }
+        }
+    }
+
     // step 2: try reducing memory use by reducing the context size
 
     {

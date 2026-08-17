@@ -16,6 +16,7 @@ enum common_params_fit_status {
 //   - this function is NOT thread safe because it modifies the global llama logger state
 //   - only parameters that have the same value as in llama_default_model_params are modified
 //     with the exception of the context size which is modified if and only if equal to 0
+//   - the KV cache types are changed from their default f16 to a quantized type if required to fit
 common_params_fit_status common_fit_params(
                          const char * path_model,
                  llama_model_params * mparams,

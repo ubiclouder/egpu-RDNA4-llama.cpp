@@ -1774,6 +1774,22 @@ struct block_mxfp4
 #define A_TYPE block_mxfp4
 #endif
 
+#define QUANT_K_F8_E4M3 32
+#define QUANT_R_F8_E4M3 1
+
+struct block_f8_e4m3
+{
+    uint8_t e;
+    uint8_t qs[QUANT_K_F8_E4M3];
+};
+
+#if defined(DATA_A_F8_E4M3)
+#define QUANT_K QUANT_K_F8_E4M3
+#define QUANT_R QUANT_R_F8_E4M3
+#define QUANT_AUXF 1
+#define A_TYPE block_f8_e4m3
+#endif
+
 #define QUANT_K_NVFP4 64
 #define QUANT_R_NVFP4 1
 
@@ -1899,6 +1915,21 @@ float e8m0_to_fp32(uint8_t x) {
     }
 
     return uintBitsToFloat(bits);
+}
+
+// OCP E4M3: 1 sign, 4 exp (bias 7), 3 mantissa, no inf, max finite 448 (0x7E)
+float e4m3_to_fp32(uint8_t x) {
+    uint v    = uint(x);
+    uint sign = (v >> 7) & 1u;
+    uint exp  = (v >> 3) & 0xFu;
+    uint man  = v & 0x7u;
+    float m;
+    if (exp == 0u) {
+        m = float(man) / 512.0;
+    } else {
+        m = (1.0 + float(man) / 8.0) * exp2(float(exp) - 7.0);
+    }
+    return sign == 1u ? -m : m;
 }
 
 #if defined(DATA_A_NVFP4)
