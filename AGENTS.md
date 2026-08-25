@@ -246,3 +246,75 @@ Chat template and parser:
 - [PEG parser](docs/development/parsing.md) - alternative to regex that llama.cpp uses to parse model's output
 - [Auto parser](docs/autoparser.md) - higher-level parser that uses PEG under the hood, automatically detect model-specific features
 - [Jinja engine](common/jinja/README.md)
+
+---
+
+## Repo-specific: RDNA4 eGPU fork (AMD Radeon AI PRO R9700 / gfx1201)
+
+This fork tracks `ggml-org/llama.cpp` (upstream) plus local RDNA4/eGPU optimization work.
+`origin` = `ubiclouder/egpu-RDNA4-gfx1201-llama.cpp-`, `upstream` = `ggml-org/llama.cpp`.
+The RDNA4 Vulkan + FP8 work lives in remote branches `origin/amd-rdna4-egpu` and
+`origin/amd-rdna4-fp8-int4` (the latter also has F8_E4M3 FP8 + auto-quantize-KV).
+
+### Environment
+
+- GPU: AMD Radeon AI PRO R9700, `gfx1201` (RDNA4), 32 GB VRAM, on eGPU/Thunderbolt.
+- OS: Ubuntu 26.04. Linux RADV Vulkan driver is used for Vulkan backend.
+- ROCm/HIP 7.1 is installed but the HIP backend additionally needs `hipblas`/`rocblas`
+  (and transitively `rocsolver`, `roctx`, `libfmt`). These are NOT installed system-wide;
+  extract their .deb packages into a local prefix and pass `LD_LIBRARY_PATH` at runtime.
+- The CMake/ninja/Vulkan-SDK/glslc toolchain is downloaded to `/tmp/opencode/deps`
+  (no root). `/tmp` gets wiped on reboot/OOM, so it must be re-downloaded each session.
+
+### Vulkan backend is slow on gfx1201 unless two things are done
+
+1. **RDNA4 detection**: upstream `get_device_architecture()` in `ggml-vulkan.cpp` stops
+   at `AMD_RDNA3`; gfx1201 is mis-classified as RDNA3 and runs the wrong pipeline/subgroup.
+   The fork branch adds `AMD_RDNA4` detection (PCI ID `0x755x`/`0x759x` + subgroup 32).
+2. **eGPU host-visible vidmem**: on Thunderbolt eGPUs the driver places small device
+   buffers in BAR (`DEVICE_LOCAL|HOST_VISIBLE`) memory; GPU access crosses the link and
+   drags decode to ~0.25-6 t/s. Set `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1` to force
+   plain `DEVICE_LOCAL`. This alone raised decode ~5-6x (4.6 -> ~25 t/s on RADV).
+   Confirm at startup that the log line shows `warp size: 32` and the correct device.
+
+Recommended Vulkan launch:
+```bash
+GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 GGML_VK_VISIBLE_DEVICES=<amd_idx> \
+  ./build-vulkan/bin/llama-server -m model.gguf --spec-type draft-mtp \
+  --spec-draft-n-max 3 -ngl 99 -c 262144 -ctk q4_0 -ctv q4_0 -fa on
+```
+(All 3 GPUs are visible on this host; the R9700 is the AMD one. Always select it.)
+
+### MTP speculative decoding
+
+- `--spec-type draft-mtp --spec-draft-n-max 3` adds ~10-30% decode. Dense models (27B)
+  benefit; MoE (e.g. Qwen3.6-35B-A3B) do NOT (only ~3B active params/token, draft head is
+  a net loss). The 27B Qwen3.8 model has MTP baked in (`blk.64.nextn.*`), so no separate
+  draft file is needed - just `--spec-type draft-mtp`.
+
+### System RAM is the hard limit for large contexts (OOM caused a reboot)
+
+30 GB system RAM + GPU TTM buffers. f16 KV at context >16K exhausts RAM and the OOM
+killer kills the whole session (it happened during a context sweep). Always use a
+quantized KV (`-ctk q4_0 -ctv q4_0`) for context >16K. The `common/fit.cpp` auto-quantize
+KV feature (`--fit`) auto-downgrades f16->q8_0->q4_0 when VRAM is short instead of
+crashing. Monitor `free -h` and do not run multiple heavy llama processes concurrently
+(they compete for the same 32 GB VRAM and 30 GB RAM).
+
+### Build
+
+- Vulkan: `cmake -B build -DGGML_VULKAN=ON` then build `llama-server`, `llama-bench`,
+  `llama-perplexity`. Pass the local Vulkan SDK include/glslc/lib paths explicitly.
+- HIP: `cmake -B build -DGGML_HIP=ON -DGPU_TARGETS=gfx1201`. `GGML_HIP_GRAPHS=OFF`
+  is measurably faster and more stable for decode on this GPU (higher stddev with ON).
+  Needs the hipblas/rocblas/... prefix + `LD_LIBRARY_PATH`.
+- Benchmark: `llama-bench -m <model> -p 512 -n 128 -pg 512,128 -r 5 -fa on`.
+  Quality: `llama-perplexity` over `wiki.test.raw` (PPL ~6.83 for this model). Always
+  run multiple repetitions (median, not single run) - results are noisy.
+- `llama-server` API timings: `/v1/chat/completions` returns `timings` incl.
+  `prompt_per_second`, `predicted_per_second`, `prompt_ms` (TTFT), `draft_n_accepted`.
+
+### Uncommitted WIP
+
+There may be a stashed, unrelated "Ollama router" feature (`git stash list`); it is not
+part of the RDNA4/FP8 work. Do not assume it is on the branch.
