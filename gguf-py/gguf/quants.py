@@ -764,6 +764,75 @@ class NVFP4(__Quant, qtype=GGMLQuantizationType.NVFP4):
         return (d * vals.astype(np.float32)).reshape(n_super, 64)
 
 
+class F8E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
+    @staticmethod
+    def e8m0_to_fp32(x: np.ndarray) -> np.ndarray:
+        bits = np.where(x == 0, np.uint32(0x00400000), np.uint32(x) << np.uint32(23))
+        return bits.view(np.float32)
+
+    @staticmethod
+    def fp32_to_e8m0(x: np.ndarray) -> np.ndarray:
+        x = np.maximum(x, np.float32(0.0))
+        # ceil so the encoded scale is never smaller than x (avoids E4M3 saturation)
+        e = np.where(x > 0, np.ceil(np.log2(x)).astype(np.int32) + 127, 0)
+        e = np.clip(e, 0, 0xFE)
+        return e.astype(np.uint8)
+
+    @staticmethod
+    def e4m3_to_fp32(x: np.ndarray) -> np.ndarray:
+        x = x.astype(np.int32)
+        sign = ((x >> 7) & 1).astype(np.float32)
+        exp = (x >> 3) & 0xF
+        man = (x & 0x7).astype(np.float32)
+        m = np.where(exp == 0, man / 512.0, (1.0 + man / 8.0) * (2.0 ** (exp.astype(np.float32) - 7)))
+        return np.where(sign == 1.0, -m, m)
+
+    @staticmethod
+    def fp32_to_e4m3(x: np.ndarray) -> np.ndarray:
+        x = x.astype(np.float32)
+        sign = np.where(x < 0, np.uint8(0x80), np.uint8(0))
+        ax = np.minimum(np.abs(x), np.float32(448.0))
+        bits = ax.view(np.uint32)
+        fp32_exp = ((bits >> 23) & 0xFF).astype(np.int32) - 127
+        fp32_man = ((bits >> 20) & 0x7).astype(np.int32)
+        e4m3_exp = fp32_exp + 7
+
+        # subnormal: value = man * 2^-9
+        sub_man = np.clip((ax * 512.0 + 0.5).astype(np.int32), 0, 7)
+        sub_result = sub_man.astype(np.uint8)
+
+        # normal with rounding
+        round_bit = ((bits >> 19) & 1).astype(np.int32)
+        man = fp32_man + round_bit
+        overflow = man > 7
+        man = np.where(overflow, 0, man)
+        exp = np.where(overflow, e4m3_exp + 1, e4m3_exp)
+        # exp=15 with man<=6 are finite (256..448); only exp>15 or (exp==15 and man==7) clamps to 0x7E
+        clamp = (exp > 15) | ((exp == 15) & (man > 6))
+        normal_result = np.where(clamp, np.uint8(0x7E), ((exp << 3) | man).astype(np.uint8))
+
+        result = np.where(
+            ax == 0, sign,
+            np.where(e4m3_exp <= 0, sub_result | sign, normal_result | sign))
+        return result.astype(np.uint8)
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        amax = np.abs(blocks).max(axis=-1, keepdims=True)
+        e = cls.fp32_to_e8m0(amax / 448.0)
+        d = cls.e8m0_to_fp32(e)
+        qs = cls.fp32_to_e4m3(blocks / d)
+        return np.concatenate([e.reshape(n_blocks, 1), qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        e, qs = np.hsplit(blocks, [1])
+        d = cls.e8m0_to_fp32(e)
+        return (d * cls.e4m3_to_fp32(qs)).reshape(n_blocks, 32)
+
+
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
     ksigns: bytes = (
         b"\x00\x81\x82\x03\x84\x05\x06\x87\x88\x09\x0a\x8b\x0c\x8d\x8e\x0f"

@@ -552,6 +552,81 @@ static inline uint8_t ggml_fp32_to_ue4m3(float x) {
     return (uint8_t) ((ue4m3_exp << 3) | ue4m3_man);
 }
 
+// E8M0: unsigned 8-bit exponent, value = 2^(e-127), no sign, no mantissa
+// 0xFF is reserved for NaN; clamp to 0xFE
+static inline uint8_t ggml_fp32_to_e8m0(float x) {
+    if (!(x > 0.0f)) {
+        return 0; // 2^-127
+    }
+    // ceil so the encoded scale is never smaller than x (avoids E4M3 saturation)
+    const int e = (int) ceilf(log2f(x)) + 127;
+    if (e <= 0) {
+        return 0;
+    }
+    if (e >= 0xFE) {
+        return 0xFE;
+    }
+    return (uint8_t) e;
+}
+
+// OCP E4M3: 1 sign, 4 exp (bias 7), 3 mantissa. Max finite = 448 (0x7E), 0x7F is NaN.
+static inline float ggml_e4m3_to_fp32(uint8_t x) {
+    const int sign = (x >> 7) & 1;
+    const int exp  = (x >> 3) & 0xF;
+    const int man  = x & 0x7;
+    float m;
+    if (exp == 0) {
+        // subnormal: man * 2^-9
+        m = (float) man / 512.0f;
+    } else {
+        m = (1.0f + (float) man / 8.0f) * exp2f((float) (exp - 7));
+    }
+    return sign ? -m : m;
+}
+
+static inline uint8_t ggml_fp32_to_e4m3(float x) {
+    const uint8_t sign = (x < 0.0f) ? 0x80 : 0x00;
+    float ax = fabsf(x);
+    if (ax >= 448.0f) {
+        return (uint8_t) (sign | 0x7E); // max finite
+    }
+    if (ax == 0.0f) {
+        return sign; // signed zero
+    }
+
+    uint32_t bits;
+    memcpy(&bits, &ax, 4);
+    const int fp32_exp = ((bits >> 23) & 0xFF) - 127;
+    const int fp32_man = (bits >> 20) & 0x7; // top 3 mantissa bits
+
+    int e4m3_exp = fp32_exp + 7;
+    if (e4m3_exp <= 0) {
+        // subnormal: value = man * 2^-9
+        int man = (int) (ax * 512.0f + 0.5f);
+        if (man <= 0) {
+            return sign;
+        }
+        if (man > 7) {
+            man = 7;
+        }
+        return (uint8_t) (sign | man);
+    }
+
+    const int round_bit = (bits >> 19) & 1;
+    int man = fp32_man + round_bit;
+    if (man > 7) {
+        man = 0;
+        e4m3_exp++;
+    }
+    if (e4m3_exp >= 15) {
+        // clamp to max finite 448 (exp=15, man=6); exp=15, man=7 is NaN
+        if (e4m3_exp > 15 || man > 6) {
+            return (uint8_t) (sign | 0x7E);
+        }
+    }
+    return (uint8_t) (sign | (e4m3_exp << 3) | man);
+}
+
 /**
  * Converts brain16 to float32.
  *

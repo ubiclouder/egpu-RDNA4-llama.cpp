@@ -5909,6 +5909,38 @@ struct test_concat : public test_case {
     }
 };
 
+// GGML_OP_CONCAT with src1 transposed (used by GDN conv input)
+struct test_concat_transposed_src1 : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 2> ne_a;     // {old tokens, channels}
+    const int64_t ne_b_tokens;             // new tokens being transposed
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, ne_a, ne_b_tokens);
+    }
+
+    test_concat_transposed_src1(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 2> ne_a = {3, 10},
+            int64_t ne_b_tokens = 4)
+        : type(type), ne_a(ne_a), ne_b_tokens(ne_b_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, ne_a[0], ne_a[1]);
+        ggml_set_name(a, "a");
+
+        // b is stored channel-major: {channels, tokens}; transposed to {tokens, channels}
+        ggml_tensor * b_raw = ggml_new_tensor_2d(ctx, type, ne_a[1], ne_b_tokens);
+        ggml_set_name(b_raw, "b_raw");
+        ggml_tensor * b = ggml_transpose(ctx, b_raw);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_concat(ctx, a, b, 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_ARGSORT
 struct test_argsort : public test_case {
     const ggml_type type;
@@ -8108,6 +8140,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q1_0,
     GGML_TYPE_Q2_0,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
+    GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
     GGML_TYPE_Q6_K,
@@ -9492,6 +9525,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_concat_transposed_src1(t, {3, 10240}, 4));
+        test_cases.emplace_back(new test_concat_transposed_src1(t, {3, 10240}, 512));
+        test_cases.emplace_back(new test_concat_transposed_src1(t, {3, 10240}, 1024));
+    }
+
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
         for (uint32_t i = 4; i <= 1024*1024; i *= 2) {
             test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {i-1, 1, 1, 1}));
@@ -10135,6 +10174,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+
+    // PP-scale attention and delta-net cases (prompt processing profile)
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, 16384, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 80, 128, 1, 512, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 512, 1, 1, false, false, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 512, 1, 1, false, true, 1));
 
     for (int col : {8192, 16384, 32768, 65536, 131072, 262144, 524288}) {
         for (int rows : {1, 4, 16}){

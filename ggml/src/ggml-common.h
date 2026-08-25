@@ -112,6 +112,9 @@ typedef sycl::half2 ggml_half2;
 #define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
 #define QR_NVFP4 2
 
+#define QI_F8_E4M3 (QK_F8_E4M3 / (4 * QR_F8_E4M3))
+#define QR_F8_E4M3 1
+
 #define QI5_0 (QK5_0 / (4 * QR5_0))
 #define QR5_0 2
 
@@ -225,6 +228,13 @@ typedef struct {
     uint8_t qs[QK_NVFP4/2];           // packed 4-bit E2M1 values (32 bytes)
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
+
+#define QK_F8_E4M3 32
+typedef struct {
+    uint8_t e;             // E8M0 scale
+    uint8_t qs[QK_F8_E4M3]; // E4M3 quants
+} block_f8_e4m3;
+static_assert(sizeof(block_f8_e4m3) == sizeof(uint8_t) + QK_F8_E4M3, "wrong f8_e4m3 block size/padding");
 
 #define QK5_0 32
 typedef struct {

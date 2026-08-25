@@ -395,6 +395,8 @@ enum vk_device_architecture {
     AMD_RDNA1,
     AMD_RDNA2,
     AMD_RDNA3,
+    AMD_RDNA3_5,
+    AMD_RDNA4,
     INTEL_XE1,
     INTEL_XE2,
     NVIDIA_PRE_TURING,
@@ -410,6 +412,7 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
         bool amd_shader_core_properties = false;
         bool integer_dot_product = false;
         bool subgroup_size_control = false;
+        bool coopmat2 = false;
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_AMD_shader_core_properties", properties.extensionName) == 0) {
@@ -418,6 +421,8 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
                 integer_dot_product = true;
             } else if (strcmp("VK_EXT_subgroup_size_control", properties.extensionName) == 0) {
                 subgroup_size_control = true;
+            } else if (strcmp("VK_NV_cooperative_matrix2", properties.extensionName) == 0) {
+                coopmat2 = true;
             }
         }
 
@@ -443,6 +448,22 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
             // RDNA
             if (shader_core_props_amd.wavefrontsPerSimd == 20) {
                 return vk_device_architecture::AMD_RDNA1;
+            }
+            if (coopmat2) {
+                // RDNA4 (gfx12) exposes VK_NV_cooperative_matrix2 for WMMA
+                return vk_device_architecture::AMD_RDNA4;
+            }
+            // AMD proprietary drivers do not expose VK_NV_cooperative_matrix2, use PCI IDs
+            // 0x755x: gfx1201 (Navi 48), 0x759x: gfx1200 (Navi 44)
+            if ((props.deviceID & 0xFFF0) == 0x7550 || (props.deviceID & 0xFFF0) == 0x7590) {
+                return vk_device_architecture::AMD_RDNA4;
+            }
+            // RADV (and the amdgpu kernel) expose the gfx IP in the device name.
+            // gfx1150-gfx1153 (Strix Point / Strix Halo / Krackan) are RDNA 3.5:
+            // same WMMA surface as RDNA3 but no int4 dot-product acceleration flag.
+            if (strstr(props.deviceName, "gfx1150") || strstr(props.deviceName, "gfx1151") ||
+                strstr(props.deviceName, "gfx1152") || strstr(props.deviceName, "gfx1153")) {
+                return vk_device_architecture::AMD_RDNA3_5;
             }
             if (integer_dot_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated) {
                 return vk_device_architecture::AMD_RDNA3;
@@ -806,6 +827,7 @@ struct vk_device_struct {
     uint32_t shader_core_count;
     bool uma;
     bool prefer_host_memory;
+    size_t vram_bytes;
     bool float_controls_rte_fp16;
     bool float_controls_denorm_preserve_fp16;
     bool subgroup_basic;
@@ -859,6 +881,12 @@ struct vk_device_struct {
 
     bool dot2_f16 {};
     bool ocp_fp4 {};
+    bool coopmat_fp8 {};
+    uint32_t coopmat_fp8_m;
+    uint32_t coopmat_fp8_n;
+    uint32_t coopmat_fp8_k;
+    bool coopmat_fp8_support {};
+    bool enumerate_coopmat_fp8 { true };
 
     bool pipeline_executable_properties_support {};
 
@@ -1104,6 +1132,7 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
+    bool ignore_buffer_memory_type_bits = false;
 
     std::unique_ptr<vk_memory_logger> memory_logger;
 
@@ -2098,6 +2127,12 @@ public:
     void log_allocation(vk_buffer_ref buf_ref, size_t size);
     void log_deallocation(vk_buffer_ref buf_ref);
 
+    // Device-local memory currently allocated through this device.
+    size_t used_device() const {
+        std::lock_guard<std::mutex> guard(log_mutex);
+        return total_device;
+    }
+
 private:
     std::map<vk::Buffer, size_t> allocations; // Track allocations
     size_t total_device;
@@ -2512,9 +2547,6 @@ struct ggml_backend_vk_buffer_context {
 };
 
 void vk_memory_logger::log_allocation(vk_buffer_ref buf_ref, size_t size) {
-    if (!vk_memory_logger_enabled) {
-        return;
-    }
     std::lock_guard<std::mutex> guard(log_mutex);
     vk_buffer buf = buf_ref.lock();
     const bool device = bool(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
@@ -2526,7 +2558,7 @@ void vk_memory_logger::log_allocation(vk_buffer_ref buf_ref, size_t size) {
 }
 
 void vk_memory_logger::log_deallocation(vk_buffer_ref buf_ref) {
-    if (buf_ref.expired() || buf_ref.lock()->size == 0 || !vk_memory_logger_enabled) {
+    if (buf_ref.expired() || buf_ref.lock()->size == 0) {
         return;
     }
 
@@ -3389,12 +3421,21 @@ static void ggml_vk_queue_command_pools_cleanup(vk_device& device) {
     }
 }
 
-static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags) {
+static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags, bool ignore_memory_type_bits = false) {
     std::vector<uint32_t> indices;
 
+#ifdef GGML_VULKAN_DEBUG
+    std::cerr << "mem_req size=" << mem_req->size << " bits=" << std::hex << mem_req->memoryTypeBits << std::dec << " flags=" << to_string(flags) << std::endl;
+#endif
     for (uint32_t i = 0; i < mem_props->memoryTypeCount; ++i) {
         vk::MemoryType memory_type = mem_props->memoryTypes[i];
-        if ((mem_req->memoryTypeBits & ((uint64_t)1 << i)) &&
+#ifdef GGML_VULKAN_DEBUG
+        std::cerr << "  type[" << i << "] heap=" << memory_type.heapIndex
+                  << " props=" << to_string(memory_type.propertyFlags)
+                  << " heapSize=" << mem_props->memoryHeaps[memory_type.heapIndex].size
+                  << " bit=" << ((mem_req->memoryTypeBits & ((uint64_t)1 << i)) ? "set" : "clear") << std::endl;
+#endif
+        if ((ignore_memory_type_bits || (mem_req->memoryTypeBits & ((uint64_t)1 << i))) &&
             (flags & memory_type.propertyFlags) == flags &&
             mem_props->memoryHeaps[memory_type.heapIndex].size >= mem_req->size) {
             indices.push_back(i);
@@ -3500,7 +3541,10 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
             const auto & req_flags = *it;
 
-            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
+            // some drivers mis-report buffer memoryTypeBits as host-only (seen on AMD eGPU via Thunderbolt),
+            // trust the memory type property flags instead for device-local requests
+            const bool ignore_bits = device->ignore_buffer_memory_type_bits && (req_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags, ignore_bits);
 
             if (memory_type_indices.empty()) {
                 continue;
@@ -4088,6 +4132,27 @@ static std::vector<GpuPipelineConfig> gpu_pipeline_configs = {
         },
         RDNA_DEFAULT_SUBGROUP_SIZE
     },
+    {
+        vk_device_architecture::AMD_RDNA3,
+        {
+            rdna2_pipelines,
+        },
+        RDNA_DEFAULT_SUBGROUP_SIZE
+    },
+    {
+        vk_device_architecture::AMD_RDNA3_5,
+        {
+            rdna2_pipelines,
+        },
+        RDNA_DEFAULT_SUBGROUP_SIZE
+    },
+    {
+        vk_device_architecture::AMD_RDNA4,
+        {
+            rdna2_pipelines,
+        },
+        RDNA_DEFAULT_SUBGROUP_SIZE
+    },
 };
 
 static uint32_t get_subgroup_size(const std::string &pipeline_name, const vk_device_architecture &arch) {
@@ -4292,6 +4357,14 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // Xe2/Xe3 with coopmat enabled - warptile performance tuning
             l_warptile = { 512, 128, 128, 16, subgroup_size_8, 32, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
             l_warptile_mmq = { 512, 128, 128, 32, subgroup_size_8, 32, 2, tm_m, tn_m, tk_m, subgroup_size_8 };
+        }
+
+        // gfx12 (RDNA4): expert (mul_mat_id) GEMMs have small m (768), so a 128-row
+        // medium tile halves the row dispatches vs 64. A/B against 64 in perf runs.
+        if (!device->coopmat2 && device->architecture == vk_device_architecture::AMD_RDNA4) {
+            m_warptile_mmqid       = { 128, 128,  64, 32, mul_mat_subgroup_size_8, 32, 2, tm_m, tn_m, tk_m, mul_mat_subgroup_size_8 };
+            m_warptile_mmqid_int   = { 128, 128,  64, 32, mul_mat_subgroup_size_8, 32, 2, 2,    2,    1,    mul_mat_subgroup_size_8 };
+            m_warptile_mmqid_int_k = { 128, 128,  64, 32, mul_mat_subgroup_size_8, 32, 1, 2,    2,    1,    mul_mat_subgroup_size_8 };
         }
 
         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
@@ -5235,6 +5308,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q5_0][i], "mul_mat_vec_q5_0_f32_f32", arr_dmmv_q5_0_f32_f32_len[reduc], arr_dmmv_q5_0_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q5_1][i], "mul_mat_vec_q5_1_f32_f32", arr_dmmv_q5_1_f32_f32_len[reduc], arr_dmmv_q5_1_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q8_0][i], "mul_mat_vec_q8_0_f32_f32", arr_dmmv_q8_0_f32_f32_len[reduc], arr_dmmv_q8_0_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_stdq, 1, 1}, {wg_size_subgroup, 1*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F8_E4M3][i], "mul_mat_vec_f8_e4m3_f32_f32", arr_dmmv_f8_e4m3_f32_f32_len[reduc], arr_dmmv_f8_e4m3_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_stdq, 1, 1}, {wg_size_subgroup, 1*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q2_K][i], "mul_mat_vec_q2_k_f32_f32", arr_dmmv_q2_k_f32_f32_len[reduc16], arr_dmmv_q2_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_TQ2_0][i], "mul_mat_vec_tq2_0_f32_f32", arr_dmmv_tq2_0_f32_f32_len[reduc16], arr_dmmv_tq2_0_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f32_f32", arr_dmmv_q3_k_f32_f32_len[reduc16], arr_dmmv_q3_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -5263,6 +5337,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q5_0][i], "mul_mat_vec_q5_0_f16_f32", arr_dmmv_q5_0_f16_f32_len[reduc], arr_dmmv_q5_0_f16_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q5_1][i], "mul_mat_vec_q5_1_f16_f32", arr_dmmv_q5_1_f16_f32_len[reduc], arr_dmmv_q5_1_f16_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q8_0][i], "mul_mat_vec_q8_0_f16_f32", arr_dmmv_q8_0_f16_f32_len[reduc], arr_dmmv_q8_0_f16_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_stdq, 1, 1}, {wg_size_subgroup, 1*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_F8_E4M3][i], "mul_mat_vec_f8_e4m3_f16_f32", arr_dmmv_f8_e4m3_f16_f32_len[reduc], arr_dmmv_f8_e4m3_f16_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_stdq, 1, 1}, {wg_size_subgroup, 1*rm_stdq, i+1}, 1, true, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q2_K][i], "mul_mat_vec_q2_k_f16_f32", arr_dmmv_q2_k_f16_f32_len[reduc16], arr_dmmv_q2_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_TQ2_0][i], "mul_mat_vec_tq2_0_f16_f32", arr_dmmv_tq2_0_f16_f32_len[reduc16], arr_dmmv_tq2_0_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f16_f32", arr_dmmv_q3_k_f16_f32_len[reduc16], arr_dmmv_q3_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -5397,6 +5472,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_IQ4_NL],  "dequant_iq4_nl",  dequant_iq4_nl_len,  dequant_iq4_nl_data,  "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_MXFP4],   "dequant_mxfp4",   dequant_mxfp4_len,   dequant_mxfp4_data,   "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_NVFP4],   "dequant_nvfp4",   dequant_nvfp4_len,   dequant_nvfp4_data,   "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_F8_E4M3], "dequant_f8_e4m3", dequant_f8_e4m3_len, dequant_f8_e4m3_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
 
     // get_rows
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_F32 ], "get_rows_f32",  get_rows_f32_len,  get_rows_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
@@ -6142,6 +6218,44 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 static bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch);
 static uint32_t ggml_vk_intel_shader_core_count(const vk::PhysicalDevice& vkdev);
 
+// Check if the driver mis-reports buffer memoryTypeBits as host-only while device-local
+// memory works when bound directly (seen with AMD proprietary driver on eGPU).
+static bool ggml_vk_buffer_memory_type_bits_broken(vk_device& device) {
+    vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+
+    vk::Buffer test_buffer = device->device.createBuffer({ {}, 256, vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst, vk::SharingMode::eExclusive, 0, nullptr });
+    vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(test_buffer);
+
+    uint32_t device_local_idx = mem_props.memoryTypeCount;
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        if (!(mem_props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+            continue;
+        }
+        if (mem_req.memoryTypeBits & (1u << i)) {
+            device->device.destroyBuffer(test_buffer);
+            return false;
+        }
+        if (device_local_idx == mem_props.memoryTypeCount) {
+            device_local_idx = i;
+        }
+    }
+    if (device_local_idx == mem_props.memoryTypeCount) {
+        device->device.destroyBuffer(test_buffer);
+        return false;
+    }
+    // bits are broken, verify that device-local memory can be bound directly
+    bool ok = false;
+    try {
+        vk::DeviceMemory mem = device->device.allocateMemory({ mem_req.size, device_local_idx });
+        device->device.bindBufferMemory(test_buffer, mem, 0);
+        device->device.freeMemory(mem);
+        ok = true;
+    } catch (const vk::SystemError&) {
+    }
+    device->device.destroyBuffer(test_buffer);
+    return ok;
+}
+
 static vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -6166,6 +6280,15 @@ static vk_device ggml_vk_get_device(size_t idx) {
 
         device->architecture = get_device_architecture(device->physical_device);
 
+        vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+        device->vram_bytes = 0;
+        for (const auto& heap : mem_props.memoryHeaps) {
+            if (heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+                device->vram_bytes += heap.size;
+            }
+        }
+        VK_LOG_DEBUG("gfx arch=" << (int) device->architecture << " vram=" << format_size(device->vram_bytes));
+
         const char* GGML_VK_PREFER_HOST_MEMORY = getenv("GGML_VK_PREFER_HOST_MEMORY");
         device->prefer_host_memory = GGML_VK_PREFER_HOST_MEMORY != nullptr;
 
@@ -6174,6 +6297,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
 
         const char* GGML_VK_ALLOW_SYSMEM_FALLBACK = getenv("GGML_VK_ALLOW_SYSMEM_FALLBACK");
         device->allow_sysmem_fallback = GGML_VK_ALLOW_SYSMEM_FALLBACK != nullptr;
+
+        const char* GGML_VK_IGNORE_BUFFER_MEMORY_TYPE_BITS = getenv("GGML_VK_IGNORE_BUFFER_MEMORY_TYPE_BITS");
+        device->ignore_buffer_memory_type_bits = GGML_VK_IGNORE_BUFFER_MEMORY_TYPE_BITS != nullptr;
 
         const char* GGML_VK_DISABLE_GRAPH_OPTIMIZE = getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
         device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
@@ -6660,6 +6786,12 @@ static vk_device ggml_vk_get_device(size_t idx) {
         device->ocp_fp4 = ocp_microscaling_extension && ocp_microscaling_features.shaderFloat4 &&
                           shader_float8_extension && shader_float8_features.shaderFloat8 &&
                           !getenv("GGML_VK_DISABLE_OCP_FP4");
+        device->coopmat_fp8 = shader_float8_extension && shader_float8_features.shaderFloat8CooperativeMatrix &&
+                              // FP8 WMMA instructions only exist on gfx12 (RDNA4). RADV and the AMD
+                              // proprietary driver may advertise shaderFloat8CooperativeMatrix on
+                              // RDNA3/3.5 without the hardware supporting the instruction.
+                              (device->vendor_id != VK_VENDOR_ID_AMD || device->architecture == vk_device_architecture::AMD_RDNA4) &&
+                              !getenv("GGML_VK_DISABLE_FP8") && device->coopmat_fp8_support && device->coopmat_fp8_m == 16 && device->coopmat_fp8_n == 16 && device->coopmat_fp8_k == 16;
 
         device->pipeline_robustness = pl_robustness_features.pipelineRobustness;
 
@@ -6831,6 +6963,11 @@ static vk_device ggml_vk_get_device(size_t idx) {
             for (auto& prop : cm_props) {
                 VK_LOG_DEBUG("ggml_vulkan: M: " << prop.MSize << " N: " << prop.NSize << " K: " << prop.KSize << " A: " << vk::to_string((vk::ComponentTypeKHR)prop.AType) << " B: " << vk::to_string((vk::ComponentTypeKHR)prop.BType) << " C: " << vk::to_string((vk::ComponentTypeKHR)prop.CType) << " Result: " << vk::to_string((vk::ComponentTypeKHR)prop.ResultType) << " saturatingAccumulation: " << prop.saturatingAccumulation << " scope: " << vk::to_string((vk::ScopeKHR)prop.scope));
 
+                if (device->enumerate_coopmat_fp8 && prop.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT) {
+                    GGML_LOG_INFO("ggml_vulkan: FP8 coopmat prop: M=%u N=%u K=%u C=%s Result=%s\n", prop.MSize, prop.NSize, prop.KSize,
+                        vk::to_string((vk::ComponentTypeKHR)prop.CType).c_str(), vk::to_string((vk::ComponentTypeKHR)prop.ResultType).c_str());
+                }
+
                 if ((vk::ComponentTypeKHR)prop.AType == vk::ComponentTypeKHR::eFloat16 &&
                     (vk::ComponentTypeKHR)prop.BType == vk::ComponentTypeKHR::eFloat16 &&
                     (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup
@@ -6897,6 +7034,26 @@ static vk_device ggml_vk_get_device(size_t idx) {
                     }
                 }
 #endif
+#if defined(VK_KHR_shader_float8) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+                if (prop.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
+                    prop.BType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT &&
+                    prop.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    prop.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    (vk::ScopeKHR)prop.scope == vk::ScopeKHR::eSubgroup &&
+                    !getenv("GGML_VK_DISABLE_FP8")
+                ) {
+                    // coopmat sizes not set yet
+                    if (device->coopmat_fp8_m == 0) {
+                        device->coopmat_fp8_support = true;
+                        device->coopmat_fp8_m = prop.MSize;
+                        device->coopmat_fp8_n = prop.NSize;
+                        device->coopmat_fp8_k = prop.KSize;
+                    } else if (device->coopmat_fp8_m == prop.MSize && device->coopmat_fp8_n == prop.NSize && device->coopmat_fp8_k == prop.KSize) {
+                        // Only enable if shape is identical
+                        device->coopmat_fp8_support = true;
+                    }
+                }
+#endif
             }
 
             if (device->coopmat_m == 0 || !device->coopmat_acc_f32_support) {
@@ -6927,9 +7084,13 @@ static vk_device ggml_vk_get_device(size_t idx) {
         device_create_info.setPNext(&device_features2);
         device->device = device->physical_device.createDevice(device_create_info);
 
-        if (device->device_fault) {
+if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
                 vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
+        }
+        if (!device->ignore_buffer_memory_type_bits && ggml_vk_buffer_memory_type_bits_broken(device)) {
+            GGML_LOG_WARN("ggml_vulkan: device %s does not expose device-local memory for buffers, using it anyway\n", device->name.c_str());
+            device->ignore_buffer_memory_type_bits = true;
         }
 
         // Queues
@@ -7243,12 +7404,14 @@ static void ggml_vk_print_gpu_info(size_t idx) {
 #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
     VkPhysicalDeviceShaderOCPMicroscalingTypesFeaturesEXT ocp_microscaling_features {};
     ocp_microscaling_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OCP_MICROSCALING_TYPES_FEATURES_EXT;
-    VkPhysicalDeviceShaderFloat8FeaturesEXT shader_float8_features {};
-    shader_float8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT;
     if (ocp_microscaling_extension) {
         last_struct->pNext = (VkBaseOutStructure *)&ocp_microscaling_features;
         last_struct = (VkBaseOutStructure *)&ocp_microscaling_features;
     }
+#endif
+#if defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+    VkPhysicalDeviceShaderFloat8FeaturesEXT shader_float8_features {};
+    shader_float8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT;
     if (shader_float8_extension) {
         last_struct->pNext = (VkBaseOutStructure *)&shader_float8_features;
         last_struct = (VkBaseOutStructure *)&shader_float8_features;
@@ -7309,13 +7472,19 @@ static void ggml_vk_print_gpu_info(size_t idx) {
                      !getenv("GGML_VK_DISABLE_OCP_FP4");
 #else
     GGML_UNUSED(ocp_microscaling_extension);
-    GGML_UNUSED(shader_float8_extension);
     const bool fp4 = false;
+#endif
+#if defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)
+    const bool fp8 = shader_float8_extension && shader_float8_features.shaderFloat8CooperativeMatrix &&
+                     !getenv("GGML_VK_DISABLE_FP8");
+#else
+    GGML_UNUSED(shader_float8_extension);
+    const bool fp8 = false;
 #endif
 
     std::string device_name = props2.properties.deviceName.data();
-    GGML_LOG_DEBUG("ggml_vulkan: %zu = %s (%s) | uma: %d | fp16: %s | bf16: %d | fp4: %d | warp size: %zu | shared memory: %d | int dot: %d | matrix cores: %s\n",
-              idx, device_name.c_str(), driver_props.driverName.data(), uma, fp16_str, bf16, fp4, subgroup_size,
+    GGML_LOG_DEBUG("ggml_vulkan: %zu = %s (%s) | uma: %d | fp16: %s | bf16: %d | fp4: %d | fp8: %d | warp size: %zu | shared memory: %d | int dot: %d | matrix cores: %s\n",
+              idx, device_name.c_str(), driver_props.driverName.data(), uma, fp16_str, bf16, fp4, fp8, subgroup_size,
               props2.properties.limits.maxComputeSharedMemorySize, integer_dot_product, matrix_cores.c_str());
 
     if (props2.properties.deviceType == vk::PhysicalDeviceType::eCpu) {
@@ -7654,6 +7823,7 @@ static vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type 
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
+        case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_TQ2_0:
             break;
         default:
@@ -7799,6 +7969,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
+        case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_TQ2_0:
             break;
         default:
@@ -7966,6 +8137,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
+        case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_TQ2_0:
             break;
         default:
@@ -12842,8 +13014,93 @@ static void ggml_vk_opt_step_sgd(ggml_backend_vk_context * ctx, vk_context& subc
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_OPT_STEP_SGD, { (uint32_t)n, 0, 0.0f, 0.0f, 0.0f, 0.0f });
 }
 
+// dim-0 concat where src1 is a transposed matrix. The generic shader reads src1
+// with a large stride, which is very slow. Copy the src0 and src1 regions with
+// two dispatches instead, using the tiled transpose shader for src1.
+static bool ggml_vk_concat_transposed_src1(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim) {
+    const ggml_type type = dst->type;
+    const size_t ts = ggml_type_size(type);
+
+    if (dim != 0 || src0->type != type || src1->type != type) {
+        return false;
+    }
+    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (!ggml_is_contiguous(dst) || !ggml_is_contiguous(src0)) {
+        return false;
+    }
+    // src1 must be a transposed matrix (dim1 is the innermost dimension)
+    if (src1->nb[1] != ts || src1->nb[0] <= ts) {
+        return false;
+    }
+    // the dst column offset for the src1 region is passed as a 16-bit push constant
+    if (src0->ne[0] >= 65536) {
+        return false;
+    }
+    if (get_misalign_bytes(ctx, src0) != 0 || get_misalign_bytes(ctx, src1) != 0 || get_misalign_bytes(ctx, dst) != 0) {
+        return false;
+    }
+
+    vk_pipeline pipeline_copy = type == GGML_TYPE_F32 ? ctx->device->pipeline_cpy_f32_f32 : ctx->device->pipeline_cpy_f16_f16;
+    vk_pipeline pipeline_transpose = type == GGML_TYPE_F32 ? ctx->device->pipeline_cpy_transpose_32 : ctx->device->pipeline_cpy_transpose_16;
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline_copy, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline_transpose, 1);
+
+    vk_subbuffer src0_buf = ggml_vk_tensor_subbuffer(ctx, src0);
+    vk_subbuffer src1_buf = ggml_vk_tensor_subbuffer(ctx, src1);
+    vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
+
+    // copy src0 into the first ne00 columns of dst
+    vk_op_unary_push_constants pc0 = vk_op_unary_push_constants_init(src0, src0, ggml_nelements(src0));
+    pc0.nb10 = (uint32_t)(dst->nb[0] / ts);
+    pc0.nb11 = (uint32_t)(dst->nb[1] / ts);
+    pc0.nb12 = (uint32_t)(dst->nb[2] / ts);
+    pc0.nb13 = (uint32_t)(dst->nb[3] / ts);
+    init_pushconst_fastdiv(pc0);
+
+    const uint32_t ne0 = ggml_nelements(src0);
+    std::array<uint32_t, 3> elements0;
+    if (ne0 > 262144) {
+        elements0 = { 512, 512, CEIL_DIV(ne0, 262144) };
+    } else if (ne0 > 512) {
+        elements0 = { 512, CEIL_DIV(ne0, 512), 1 };
+    } else {
+        elements0 = { ne0, 1, 1 };
+    }
+
+    // transpose src1 into the remaining columns of dst
+    vk_op_unary_push_constants pc1 = vk_op_unary_push_constants_init(src1, src1, ggml_nelements(src1));
+    pc1.nb10 = (uint32_t)(dst->nb[0] / ts);
+    pc1.nb11 = (uint32_t)(dst->nb[1] / ts);
+    pc1.nb12 = (uint32_t)(dst->nb[2] / ts);
+    pc1.nb13 = (uint32_t)(dst->nb[3] / ts);
+    pc1.misalign_offsets = (uint32_t)src0->ne[0];
+    init_pushconst_fastdiv(pc1);
+
+    std::array<uint32_t, 3> elements1 = {
+        (uint32_t)CEIL_DIV(src1->ne[0], 32),
+        (uint32_t)CEIL_DIV(src1->ne[1], 32),
+        (uint32_t)(src1->ne[2] * src1->ne[3]),
+    };
+    elements1[0] = std::min(elements1[0], ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+    elements1[1] = std::min(elements1[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+    elements1[2] = std::min(elements1[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+
+    // the two dispatches write disjoint dst regions, no barrier is needed between them
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_copy, { src0_buf, dst_buf }, pc0, elements0);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_transpose, { src1_buf, dst_buf }, pc1, elements1);
+
+    return true;
+}
+
 static void ggml_vk_concat(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     int * op_params = (int *)dst->op_params;
+
+    if (ggml_vk_concat_transposed_src1(ctx, subctx, src0, src1, dst, op_params[0])) {
+        return;
+    }
 
     const uint32_t unit_size = ggml_vk_concat_unit_size(dst->type);
     const uint32_t units_per_block = ggml_type_size(dst->type) / unit_size;
@@ -18035,6 +18292,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_NVFP4:
+                    case GGML_TYPE_F8_E4M3:
                     case GGML_TYPE_TQ2_0:
                         break;
                     default:
@@ -18818,7 +19076,7 @@ static bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDevicePrope
     case VK_VENDOR_ID_AMD:
         if (driver_props.driverID == vk::DriverId::eAmdProprietary || driver_props.driverID == vk::DriverId::eAmdOpenSource) {
             // Workaround for AMD proprietary driver reporting support on all GPUs
-            return arch == vk_device_architecture::AMD_RDNA3;
+            return arch == vk_device_architecture::AMD_RDNA3 || arch == vk_device_architecture::AMD_RDNA3_5 || arch == vk_device_architecture::AMD_RDNA4;
         }
         return true;
     default:

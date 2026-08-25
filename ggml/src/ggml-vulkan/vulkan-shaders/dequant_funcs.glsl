@@ -510,6 +510,22 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_F8_E4M3)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    return vec2(e4m3_to_fp32(data_a[a_offset + ib].qs[iqs]),
+                e4m3_to_fp32(data_a[a_offset + ib].qs[iqs + 1]));
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    return vec4(e4m3_to_fp32(data_a[a_offset + ib].qs[iqs]),
+                e4m3_to_fp32(data_a[a_offset + ib].qs[iqs + 1]),
+                e4m3_to_fp32(data_a[a_offset + ib].qs[iqs + 2]),
+                e4m3_to_fp32(data_a[a_offset + ib].qs[iqs + 3]));
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(e8m0_to_fp32(data_a[a_offset + ib].e), 0);
+}
+#endif
+
 #if defined(DATA_A_NVFP4)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint sub = iqs >> 4;

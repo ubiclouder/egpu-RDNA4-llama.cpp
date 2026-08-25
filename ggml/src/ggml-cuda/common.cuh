@@ -878,6 +878,61 @@ static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_ue4m3(float x) {
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 }
 
+// OCP E4M3: 1 sign, 4 exp (bias 7), 3 mantissa. Max finite = 448 (0x7E), 0x7F is NaN.
+static __device__ __forceinline__ float ggml_cuda_e4m3_to_fp32(uint8_t x) {
+    const int sign = (x >> 7) & 1;
+    const int exp  = (x >> 3) & 0xF;
+    const int man  = x & 0x7;
+    float m;
+    if (exp == 0) {
+        m = (float) man / 512.0f;
+    } else {
+        m = (1.0f + (float) man / 8.0f) * exp2f((float) (exp - 7));
+    }
+    return sign ? -m : m;
+}
+
+static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_e4m3(float x) {
+    const uint8_t sign = (x < 0.0f) ? 0x80 : 0x00;
+    float ax = fabsf(x);
+    if (ax >= 448.0f) {
+        return (uint8_t) (sign | 0x7E);
+    }
+    if (ax == 0.0f) {
+        return sign;
+    }
+
+    uint32_t bits;
+    memcpy(&bits, &ax, sizeof(bits));
+    const int fp32_exp = ((bits >> 23) & 0xFF) - 127;
+    const int fp32_man = (bits >> 20) & 0x7;
+
+    int e4m3_exp = fp32_exp + 7;
+    if (e4m3_exp <= 0) {
+        int man = (int) (ax * 512.0f + 0.5f);
+        if (man <= 0) {
+            return sign;
+        }
+        if (man > 7) {
+            man = 7;
+        }
+        return (uint8_t) (sign | man);
+    }
+
+    const int round_bit = (bits >> 19) & 1;
+    int man = fp32_man + round_bit;
+    if (man > 7) {
+        man = 0;
+        e4m3_exp++;
+    }
+    if (e4m3_exp >= 15) {
+        if (e4m3_exp > 15 || man > 6) {
+            return (uint8_t) (sign | 0x7E);
+        }
+    }
+    return (uint8_t) (sign | (e4m3_exp << 3) | man);
+}
+
 __device__ __forceinline__ uint8_t ggml_cuda_float_to_fp4_e2m1(float x, float e) {
     const uint8_t sign_bit = (x < 0.0f) << 3;
     float         ax       = fabsf(x) * e;
@@ -1032,6 +1087,13 @@ struct ggml_cuda_type_traits<GGML_TYPE_NVFP4> {
     static constexpr int qk = QK_NVFP4;
     static constexpr int qr = QR_NVFP4;
     static constexpr int qi = QI_NVFP4;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_F8_E4M3> {
+    static constexpr int qk = QK_F8_E4M3;
+    static constexpr int qr = QR_F8_E4M3;
+    static constexpr int qi = QI_F8_E4M3;
 };
 
 template<>
